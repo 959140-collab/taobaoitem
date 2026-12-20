@@ -30,6 +30,22 @@ try:
 except ImportError:
     pytesseract = None
 
+# ── WooCommerce 上传模块 ──
+try:
+    from woo_uploader import WooUploaderWindow
+    def open_woo_uploader(parent):
+        WooUploaderWindow(parent)
+except ImportError:
+    def open_woo_uploader(parent):
+        from tkinter import messagebox
+        messagebox.showerror("Module Missing", "woo_uploader.py not found or dependencies missing.")
+
+# ── 公共翻译模块 ──
+try:
+    from translator import translate_batch as _shared_translate_batch
+except ImportError:
+    _shared_translate_batch = None
+
 # ── 加载置文件 ──────────────────────────────────────────────
 def load_config():
     cfg_path = os.path.join(os.path.dirname(__file__), "config.json")
@@ -58,8 +74,8 @@ def save_history(content):
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'download.log')
 
 class AppLogger:
-    """追加写 download.log，线程安"""
-    _lock = threading.Lock() if False else __import__('threading').Lock()
+    """追加写 download.log，线程安全"""
+    _lock = threading.Lock()
 
     def _write(self, level, msg):
         ts = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -106,36 +122,51 @@ def play_sound(success=True):
     except Exception:
         pass
 
-def system_beep():
-    sys_name = platform.system()
-    try:
-        if sys_name == 'Windows':
-            import winsound
-            winsound.Beep(1000, 500)
-        elif sys_name == 'Darwin':
-            os.system('afplay /System/Library/Sounds/Glass.aiff &')
-        else:
-            print('\a', end='', flush=True)
-    except Exception:
-        pass
-
 # ─── 爬虫核心 ─────────────────────────────────────────────────
 class TaobaoScraper:
-    def __init__(self, urls, log_queue):
+    def __init__(self, urls, log_queue, cli=False, only=None, out_dir=None, status_file=None):
         self.urls = urls
         self.log_queue = log_queue
         self.logger = app_logger
-        downloads_dir = os.path.join(str(Path.home()), 'Downloads', 'Taobao_Data')
+        self.cli = cli
+        self.only = set(only) if only else None
+        self.status_file = status_file
+        self.result = {"ok": False, "items": []}
+        downloads_dir = out_dir or os.path.join(str(Path.home()), 'Downloads', 'Taobao_Data')
         os.makedirs(downloads_dir, exist_ok=True)
         self.base_dir = downloads_dir
         self.has_sku_downloaded = False
 
     def log(self, msg):
-        self.log_queue.put(msg)
+        if self.cli:
+            print(msg, flush=True)
+        if self.log_queue is not None:
+            self.log_queue.put(msg)
+
+    def _write_status(self, state, **kw):
+        if not self.status_file:
+            return
+        data = {"state": state, "time": time.strftime('%Y-%m-%d %H:%M:%S'), **kw}
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.status_file)), exist_ok=True)
+            with open(self.status_file, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _check_duplicate(self, item_id):
+        """检查 base_dir 下是否已有相同商品 ID 的文件夹。
+        有则返回已存在的文件夹名，无则返回 None。"""
+        if not os.path.isdir(self.base_dir):
+            return None
+        for name in os.listdir(self.base_dir):
+            if name.startswith(f"{item_id}_") and os.path.isdir(os.path.join(self.base_dir, name)):
+                return name
+        return None
 
     def run(self):
         with sync_playwright() as p:
-            user_data_dir = os.path.join(os.getcwd(), 'chrome_user_data')
+            user_data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chrome_user_data')
             browser = p.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 headless=False,
@@ -145,31 +176,62 @@ class TaobaoScraper:
                     "--disable-infobars"
                 ]
             )
-            page = browser.new_page()
-            stealth_sync(page)
+            try:
+                page = browser.new_page()
+                stealth_sync(page)
 
-            total = len(self.urls)
-            failed = False
-            for idx, url in enumerate(self.urls, 1):
-                if not url.strip():
-                    continue
-                self.log(f"\n[{idx}/{total}] 正在处理: {url}")
-                self.logger.begin(url)
-                try:
-                    self.process_item(page, url.strip())
-                except Exception as e:
-                    self.log(f"\n❌ 下载失败，程序终止。错误: {e}")
-                    self.logger.failure(url, e)
-                    play_sound(success=False)
-                    failed = True
-                    break
+                total = len(self.urls)
+                failed = False
+                for idx, url in enumerate(self.urls, 1):
+                    if not url.strip():
+                        continue
+                    self.log(f"\n[{idx}/{total}] 正在处理: {url}")
+                    self.logger.begin(url)
+                    try:
+                        self.process_item(page, url.strip())
+                    except Exception as e:
+                        self.log(f"\n❌ 下载失败，程序终止。错误: {e}")
+                        self.logger.failure(url, e)
+                        play_sound(success=False)
+                        failed = True
+                        break
 
-            browser.close()
-            if not failed:
-                self.log(f"\n✅ 部 {total} 件商品下载完成！文件保存在:\n{self.base_dir}")
+                if not failed:
+                    self.log(f"\n✅ 部 {total} 件商品下载完成！文件保存在:\n{self.base_dir}")
+            finally:
+                browser.close()
 
     def process_item(self, page, url):
         try:
+            # ── 先提取商品 ID，检查是否已存在（避免重复打开页面）──
+            item_id = "unknown"
+            match = re.search(r'id=(\d+)', url)
+            if match:
+                item_id = match.group(1)
+
+            existing = self._check_duplicate(item_id) if item_id != "unknown" else None
+            if existing and self.cli:
+                self.log(f"CLI: 已存在 {existing}，覆盖重下")
+                shutil.rmtree(os.path.join(self.base_dir, existing), ignore_errors=True)
+                existing = None
+            if existing:
+                self.log(f"⚠️ 检测到重复商品: {item_id} ({existing})，向用户确认...")
+                result = []
+                event = threading.Event()
+                self.log_queue.put(("ASK_DUPLICATE", item_id, existing, result, event))
+                event.wait()
+                if not result or not result[0]:
+                    self.log(f"⏭️ 用户选择跳过: {item_id}")
+                    self.log_queue.put(("RETURN_TO_INPUT",))
+                    return
+                else:
+                    old_path = os.path.join(self.base_dir, existing)
+                    self.log(f"🔄 用户选择覆盖，删除旧数据: {old_path}")
+                    try:
+                        shutil.rmtree(old_path)
+                    except Exception as e:
+                        self.log(f"⚠️ 删除旧文件夹失败: {e}")
+
             # 网络拦截：捕获 .mp4 响应 URL
             captured_videos = []
             def _capture_video(resp):
@@ -187,10 +249,9 @@ class TaobaoScraper:
             page.remove_listener('response', _capture_video)
 
             title = page.title().split('-')[0].strip()
-            item_id = "unknown"
-            match = re.search(r'id=(\d+)', url)
-            if match:
-                item_id = match.group(1)
+            # 如果标题是"身份验证"相关，说明被反爬拦截了
+            if "阿里巴巴" in title or "身份验证" in title:
+                self.log(f"⚠️ 页面需要验证: {title}")
 
             safe_title = sanitize_filename(title)
             if len(safe_title) > 35:
@@ -342,7 +403,7 @@ class TaobaoScraper:
                     for item in image_candidates:
                         if item.get("is_video"):
                             try: os.remove(item["temp_path"])
-                            except: pass
+                            except Exception: pass
                     time.sleep(0.5) # ensure handles are free
                     shutil.rmtree(item_dir, ignore_errors=True)
                     self.log(f"  ❌ 当前商品【{safe_title}】已跳过，未保存任何信息。")
@@ -384,7 +445,7 @@ class TaobaoScraper:
                     for item in image_candidates:
                         if item.get("is_video") and item not in user_selected:
                             try: os.remove(item["temp_path"])
-                            except: pass
+                            except Exception: pass
 
                     # 写 sku_names.txt：只写被选中的规格，没选则不创建
                     if sku_entries and sku_dir:
@@ -398,7 +459,7 @@ class TaobaoScraper:
                     for item in image_candidates:
                         if item.get("is_video"):
                             try: os.remove(item["temp_path"])
-                            except: pass
+                            except Exception: pass
             else:
                 self.log(f"  [结果] 未获取到有效内容。")
 
@@ -414,6 +475,16 @@ class TaobaoScraper:
                         written += 1
                         self.log(f"    属性 {written}: {prop[:50]}")
 
+            _counts = {"main": 0, "detail": 0, "sku": 0, "video": 0}
+            for _root, _dirs, _files in os.walk(item_dir):
+                for _fn in _files:
+                    if _fn.startswith('main_'): _counts['main'] += 1
+                    elif _fn.startswith('desc_'): _counts['detail'] += 1
+                    elif _fn.endswith('.mp4'): _counts['video'] += 1
+                    elif 'sku' in _root and _fn.endswith('.jpg'): _counts['sku'] += 1
+            self.result['items'].append({"item_id": item_id, "title": safe_title,
+                "dir": item_dir, "counts": _counts,
+                "info": os.path.join(item_dir, 'info.txt')})
             self.log(f"  ✅ 【{safe_title}】下载完成")
             self.log(f"     保存路径: {item_dir}")
             self.log(f"OPEN_DIR::{item_dir}")
@@ -430,8 +501,29 @@ class TaobaoScraper:
             is_blocked = any(k in title for k in ["验证码", "滑块", "安验证", "登录", "login", "Login", "登录淘宝"])
             if not is_blocked:
                 is_blocked = page.locator(".nc-container, #baxia-dialog-content, #login, #J_LoginBox, .baxia-dialog").count() > 0
-            if is_blocked:
-                system_beep()
+            if is_blocked and self.cli:
+                play_sound(success=True)
+                shot = os.path.join(os.path.dirname(os.path.abspath(self.status_file)) if self.status_file else self.base_dir, 'login_qr.png')
+                try:
+                    page.screenshot(path=shot)
+                except Exception:
+                    shot = None
+                self._write_status('waiting_login_or_captcha', screenshot=shot,
+                                   message='需要扫码登录或过验证码，请在浏览器窗口完成，程序自动检测继续')
+                self.log(f"  --> CLI: 需要登录/验证码，已截图 {shot}，等待扫码（最长10分钟）...")
+                waited = 0
+                while waited < 600:
+                    time.sleep(5); waited += 5
+                    t2 = page.title()
+                    blocked2 = any(k in t2 for k in ["验证码", "滑块", "安验证", "登录", "login", "Login", "登录淘宝"]) or page.locator(".nc-container, #baxia-dialog-content, #login, #J_LoginBox, .baxia-dialog").count() > 0
+                    if not blocked2:
+                        break
+                else:
+                    raise RuntimeError('等待登录/验证码超时10分钟')
+                self._write_status('resumed')
+                time.sleep(2)
+            elif is_blocked:
+                play_sound(success=True)
                 self.log("  --> 检测到安拦截或需要登录，等待浏览器中手动完成...")
                 event = threading.Event()
                 self.log_queue.put(("SHOW_TOP_DIALOG", "安拦截或需要登录", "检测到验证码、滑块或需要手动登录淘宝。\n\n如果当前在登录页，请在弹出的浏览器中登您的账号；如果出现验证码也请手动处理。\n\n完成后点击「确定」继续任务。", event))
@@ -608,6 +700,16 @@ class TaobaoScraper:
         return sku_candidates, all_sku_names
 
     def ask_user_for_images(self, candidates):
+        if self.cli:
+            if not self.only:
+                return candidates
+            keep = []
+            for c in candidates:
+                g = c.get('group', '')
+                kind = 'main' if g == '主图' else 'detail' if g == '详情图' else 'sku' if g.startswith('规格') else 'video'
+                if kind in self.only or c.get('is_video'):
+                    keep.append(c)
+            return keep
         event = threading.Event()
         result_box = []
         self.log_queue.put(("ASK_USER_IMAGES", candidates, event, result_box))
@@ -685,13 +787,13 @@ class ImageLabelWindow:
             if p and os.path.exists(p):
                 self.file_path.set(p)
                 return
-        except: pass
+        except Exception: pass
         try:
             p = self.win.clipboard_get().strip().strip("{}").strip('"').strip("'")
             if p and os.path.exists(p):
                 self.file_path.set(p)
                 return
-        except: pass
+        except Exception: pass
         messagebox.showinfo("提示", "未能从剪贴板获取文件路径。", parent=self.win)
 
     def _browse(self):
@@ -722,15 +824,24 @@ class ImageLabelWindow:
         r1 = tk.Frame(header); r1.pack(pady=4)
         def translate_all():
             to_translate = [(ze, ee) for sv, ze, ee, fn in self.edit_data if not sv.get()]
+            if not to_translate: return
+            def _set_text(entry, text):
+                entry.delete(0, "end")
+                entry.insert(0, text)
             def _do():
                 for ze, ee in to_translate:
                     zh = ze.get().strip()
                     if not zh: continue
-                    self.win.after(0, lambda e=ee: [e.delete(0, "end"), e.insert(0, "正在翻译...")])
+                    self.win.after(0, lambda e=ee: _set_text(e, "正在翻译..."))
                     res = self._translate_batch([zh])
-                    self.win.after(0, lambda e=ee, v=res[0]: [e.delete(0, "end"), e.insert(0, v or "失败")])
+                    self.win.after(0, lambda e=ee, v=res[0]: _set_text(e, v or "失败"))
+                self.win.after(0, lambda: messagebox.showinfo("完成", "全部翻译完毕！", parent=self.win))
             threading.Thread(target=_do, daemon=True).start()
         tk.Button(r1, text="🌐 翻译", command=translate_all, **btn_opts).pack(side="left", padx=3)
+        def invert_selection():
+            for sv, _, _, _ in self.edit_data:
+                sv.set(not sv.get())
+        tk.Button(r1, text="🌓 反选", command=invert_selection, **btn_opts).pack(side="left", padx=3)
         tk.Button(r1, text="🔄 重载", command=lambda: self._process(txt_path), **btn_opts).pack(side="left", padx=3)
         def save_changes():
             lines = []
@@ -745,6 +856,48 @@ class ImageLabelWindow:
             except Exception as e: messagebox.showerror("错误", str(e), parent=self.win)
         tk.Button(r1, text="💾 保存", command=save_changes, **btn_opts).pack(side="left", padx=3)
         tk.Button(r1, text="🚀 写入", command=lambda: self._finalize(base_dir), **btn_opts).pack(side="left", padx=3)
+
+        def show_attr_values():
+            zh_list = []
+            en_list = []
+            for _, ze, ee, _ in self.edit_data:
+                zh = ze.get().strip()
+                en = ee.get().strip()
+                if en in ("正在翻译...", "翻译失败"): en = ""
+                if zh:
+                    zh_list.append(zh)
+                if en:
+                    en_list.append(en)
+            
+            zh_str = "|".join(zh_list)
+            en_str = "|".join(en_list)
+            
+            top = tk.Toplevel(self.win)
+            top.title("规格属性值拼接")
+            top.geometry("600x450")
+            
+            tk.Label(top, text="中文规格拼接 (用 | 分隔):", font=("Arial", 11, "bold")).pack(anchor="w", padx=10, pady=(10, 0))
+            zh_text = tk.Text(top, height=8, font=("Arial", 10))
+            zh_text.pack(fill="both", expand=True, padx=10, pady=5)
+            zh_text.insert("1.0", zh_str)
+            
+            tk.Label(top, text="英文规格拼接 (用 | 分隔):", font=("Arial", 11, "bold")).pack(anchor="w", padx=10, pady=(10, 0))
+            en_text = tk.Text(top, height=8, font=("Arial", 10))
+            en_text.pack(fill="both", expand=True, padx=10, pady=5)
+            en_text.insert("1.0", en_str)
+            
+            def copy_to_clipboard(txt_widget, label):
+                content = txt_widget.get("1.0", "end-1c")
+                self.win.clipboard_clear()
+                self.win.clipboard_append(content)
+                messagebox.showinfo("成功", f"{label}已复制到剪贴板", parent=top)
+
+            btn_frame = tk.Frame(top)
+            btn_frame.pack(pady=10)
+            tk.Button(btn_frame, text="复制中文", command=lambda: copy_to_clipboard(zh_text, "中文规格"), font=("Arial", 11), padx=10).pack(side="left", padx=5)
+            tk.Button(btn_frame, text="复制英文", command=lambda: copy_to_clipboard(en_text, "英文规格"), font=("Arial", 11), padx=10).pack(side="left", padx=5)
+
+        tk.Button(r1, text="📋 属性值", command=show_attr_values, **btn_opts).pack(side="left", padx=3)
         
         tk.Label(r1, text="查找:").pack(side="left", padx=(8, 2))
         f_ent = tk.Entry(r1, width=10); f_ent.pack(side="left", padx=2)
@@ -775,18 +928,22 @@ class ImageLabelWindow:
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        scrollable_content.columnconfigure(2, weight=1)
         scrollable_content.columnconfigure(3, weight=1)
+        scrollable_content.columnconfigure(4, weight=1)
         self.edit_data = []
         for i, (name_zh, filename, name_en) in enumerate(entries, start=1):
             sv = tk.BooleanVar(value=False)
-            tk.Checkbutton(scrollable_content, variable=sv).grid(row=i, column=0)
-            ze = tk.Entry(scrollable_content, font=("Arial", 11))
-            ze.insert(0, name_zh); ze.grid(row=i, column=2, sticky="ew", padx=2, pady=2)
-            ee = tk.Entry(scrollable_content, font=("Arial", 11))
-            ee.insert(0, name_en); ee.grid(row=i, column=3, sticky="ew", padx=2, pady=2)
-            tk.Button(scrollable_content, text="🖼️", command=lambda f=filename, e=ee: self._show_preview(f, base_dir, e), relief="flat").grid(row=i, column=1)
-            tk.Button(scrollable_content, text="翻译", command=lambda z=ze, e=ee: self._single_trans(z, e)).grid(row=i, column=4, padx=2)
+            processed_path = os.path.join(base_dir, filename.replace(".jpg", "_en.jpg"))
+            row_bg = "#E3F2FD" if os.path.exists(processed_path) else "white"
+            
+            tk.Checkbutton(scrollable_content, variable=sv, bg=row_bg).grid(row=i, column=0)
+            tk.Label(scrollable_content, text=str(i), font=("Arial", 10), bg=row_bg, width=3).grid(row=i, column=1)
+            ze = tk.Entry(scrollable_content, font=("Arial", 11), bg=row_bg)
+            ze.insert(0, name_zh); ze.grid(row=i, column=3, sticky="ew", padx=2, pady=2)
+            ee = tk.Entry(scrollable_content, font=("Arial", 11), bg=row_bg)
+            ee.insert(0, name_en); ee.grid(row=i, column=4, sticky="ew", padx=2, pady=2)
+            tk.Button(scrollable_content, text="🖼️", command=lambda f=filename, e=ee: self._show_preview(f, base_dir, e), relief="flat", bg=row_bg).grid(row=i, column=2)
+            tk.Button(scrollable_content, text="翻译", command=lambda z=ze, e=ee: self._single_trans(z, e)).grid(row=i, column=5, padx=2)
             self.edit_data.append((sv, ze, ee, filename))
 
 
@@ -824,7 +981,8 @@ class ImageLabelWindow:
                 self.preview_win.geometry(f"+{self.win.winfo_x() + self.win.winfo_width() + 10}+{self.win.winfo_y()}")
             self.preview_label.config(image=tk_img); self.preview_label.image = tk_img
             self.preview_win.title(f"预览: {fname}")
-        except: pass
+        except Exception as e:
+            app_logger._write('WARN', f'预览图片失败 {fname}: {e}')
 
     def _generate_labeled_image(self, img_path, text):
         from PIL import Image, ImageDraw, ImageFont, ImageStat
@@ -842,7 +1000,7 @@ class ImageLabelWindow:
         def get_f(s):
             for fp in ["/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial.ttf"]:
                 try: return ImageFont.truetype(fp, s)
-                except: continue
+                except Exception: continue
             return ImageFont.load_default()
         font = get_f(f_size)
         bbox = draw.textbbox((0, 0), text, font=font)
@@ -859,7 +1017,10 @@ class ImageLabelWindow:
         zh = ze.get().strip()
         if not zh: return
         ee.delete(0, "end"); ee.insert(0, "正在翻译...")
-        threading.Thread(target=lambda: [res:=self._translate_batch([zh]), self.win.after(0, lambda: [ee.delete(0, "end"), ee.insert(0, res[0] or "失败")])], daemon=True).start()
+        def _do():
+            res = self._translate_batch([zh])
+            self.win.after(0, lambda: [ee.delete(0, "end"), ee.insert(0, res[0] or "失败")])
+        threading.Thread(target=_do, daemon=True).start()
 
     def _finalize(self, base_dir):
         data = [(ze.get().strip(), ee.get().strip(), fn) for _, ze, ee, fn in self.edit_data if ee.get().strip() not in ("正在翻译...", "翻译失败")]
@@ -870,8 +1031,10 @@ class ImageLabelWindow:
         for i, (zh, en, fn) in enumerate(data, 1):
             path = os.path.join(base_dir, fn)
             if os.path.exists(path):
-                try: self._add_label(path, en)
-                except: pass
+                try:
+                    self._add_label(path, en)
+                except Exception as e:
+                    app_logger._write('WARN', f'图片处理失败 {fn}: {e}')
         self.win.after(0, lambda: messagebox.showinfo("完成", "图片处理完成！", parent=self.win))
 
     def _parse_txt(self, txt_path):
@@ -879,7 +1042,7 @@ class ImageLabelWindow:
             with open(txt_path, "rb") as f: raw = f.read()
             for enc in ["utf-8-sig", "utf-16", "utf-8", "gbk"]:
                 try: content = raw.decode(enc); break
-                except: continue
+                except Exception: continue
             else: return []
             res = []
             for line in content.split(",\n"):
@@ -888,31 +1051,21 @@ class ImageLabelWindow:
                     p = line.split("|")
                     if len(p) >= 2: res.append((p[0].strip(), p[1].strip(), p[2].strip() if len(p)>2 else ""))
             return res
-        except: return []
+        except Exception as e:
+            app_logger._write('ERROR', f'parse_txt 失败: {e}')
+            return []
 
     def _translate_batch(self, names):
-        cfg = self.config.get("aliyun", {})
-        ak_id, ak_sec = cfg.get("access_key_id", ""), cfg.get("access_key_secret", "")
-        if not ak_id or not ak_sec: return [None] * len(names)
-        try:
-            from alibabacloud_alimt20181012.client import Client
-            from alibabacloud_alimt20181012 import models as alimt_models
-            from alibabacloud_tea_openapi import models as open_api_models
-            client = Client(open_api_models.Config(access_key_id=ak_id, access_key_secret=ak_sec, endpoint="mt.aliyuncs.com"))
-            results = []
-            for name in names:
-                try:
-                    resp = client.translate_ecommerce(alimt_models.TranslateECommerceRequest(source_language="zh", target_language="en", source_text=name, format_type="text", scene="title"))
-                    results.append(resp.body.data.translated)
-                except: results.append(None)
-            return results
-        except: return [None] * len(names)
+        if _shared_translate_batch is not None:
+            return _shared_translate_batch(names, self.config)
+        return [None] * len(names)
 
     def _add_label(self, img_path, text):
         try:
             new_img = self._generate_labeled_image(img_path, text)
             new_img.save(img_path.replace(".jpg", "_en.jpg") if "_en" not in img_path else img_path, "JPEG", quality=95)
-        except: pass
+        except Exception as e:
+            app_logger._write('ERROR', f'图片贴标失败 {img_path}: {e}')
 def run_app():
     global _HAS_DND
     root = tk.Tk()
@@ -1014,7 +1167,11 @@ def run_app():
     tk.Button(tool_row, text="🏷  图片增加英文标题",
               command=lambda: ImageLabelWindow(root),
               font=("Arial", 12), padx=14, pady=4,
-              bg="#f0f4ff", fg="#2255cc").pack()
+              bg="#f0f4ff", fg="#2255cc").pack(side="left", padx=4)
+    tk.Button(tool_row, text="📤  上传到 WooCommerce",
+              command=lambda: open_woo_uploader(root),
+              font=("Arial", 12), padx=14, pady=4,
+              bg="#e8f5e9", fg="#2e7d32").pack(side="left", padx=4)
 
     preview_frame = tk.Frame(input_frame)
     preview_frame.pack(fill='x', padx=12, pady=5)
@@ -1299,9 +1456,20 @@ def run_app():
                     elif msg[0] == "SHOW_TOP_DIALOG":
                         messagebox.showwarning(msg[1], msg[2], parent=root)
                         msg[3].set()
+                    elif msg[0] == "ASK_DUPLICATE":
+                        item_id, existing, result, event = msg[1], msg[2], msg[3], msg[4]
+                        overwrite = messagebox.askyesno(
+                            "重复商品",
+                            f"检测到商品 ID {item_id} 已存在:\n\n{existing}\n\n是否覆盖旧数据？\n（选「是」覆盖，「否」跳过此商品）",
+                            parent=root
+                        )
+                        result.append(overwrite)
+                        event.set()
                     elif msg[0] == "SCRAPE_DONE":
                         if len(msg) > 1 and msg[1]:
                             done_btn_frame.pack(pady=(0, 8))
+                    elif msg[0] == "RETURN_TO_INPUT":
+                        show_input_page()
                     continue
                 
                 log_box.configure(state='normal')
@@ -1337,9 +1505,33 @@ def run_app():
 
 
 # ─── 口 ─────────────────────────────────────────────────────
+def run_cli(argv):
+    import argparse
+    ap = argparse.ArgumentParser(description='淘宝/天猫商品下载 CLI（无参数启动为原 GUI）')
+    ap.add_argument('--url', required=True, help='商品链接，可多次传入', action='append')
+    ap.add_argument('--only', default=None, help='逗号分隔: main,sku,detail；默认全下')
+    ap.add_argument('--out', default=None, help='输出根目录，默认 ~/Downloads/Taobao_Data')
+    ap.add_argument('--status-file', default=None, help='状态 JSON 路径（登录等待/结果）')
+    args = ap.parse_args(argv)
+    only = [x.strip() for x in args.only.split(',')] if args.only else None
+    scraper = TaobaoScraper(args.url, None, cli=True, only=only,
+                            out_dir=args.out, status_file=args.status_file)
+    scraper._write_status('running', urls=args.url)
+    try:
+        scraper.run()
+        scraper.result['ok'] = bool(scraper.result['items'])
+    except Exception as e:
+        scraper.result['error'] = str(e)
+    scraper._write_status('done' if scraper.result['ok'] else 'failed', result=scraper.result)
+    print(json.dumps(scraper.result, ensure_ascii=False))
+    return 0 if scraper.result['ok'] else 1
+
 if __name__ == "__main__":
+    import sys
     app_logger.start()
     try:
+        if len(sys.argv) > 1:
+            sys.exit(run_cli(sys.argv[1:]))
         run_app()
     finally:
         app_logger.exit()
